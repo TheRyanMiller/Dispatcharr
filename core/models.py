@@ -690,6 +690,18 @@ class CoreSettings(models.Model):
         return cls.get_stream_settings().get("m3u_hash_key", "")
 
     @classmethod
+    def get_m3u_hash_key_uncached(cls):
+        """Read the M3U Hash Key straight from Postgres, skipping the cache.
+
+        Used only when the cached value names no usable field, to tell an
+        unset setting apart from a cache entry filled with the code default
+        before migration 0020 wrote the real row. A missing row reads as
+        unset, not as the code default.
+        """
+        stored = cls._load_group_value(STREAM_SETTINGS_KEY, {})
+        return stored.get("m3u_hash_key", "")
+
+    @classmethod
     def get_preferred_region(cls):
         return cls.get_system_settings().get("preferred_region")
 

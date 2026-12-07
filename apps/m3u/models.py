@@ -7,7 +7,10 @@ from django.dispatch import receiver
 from apps.channels.models import StreamProfile
 from django_celery_beat.models import PeriodicTask
 from core.utils import custom_properties_as_dict
-from .utils import parse_m3u_hash_keys
+from .utils import parse_m3u_hash_keys, resolve_m3u_hash_keys
+import logging
+
+logger = logging.getLogger(__name__)
 
 CUSTOM_M3U_ACCOUNT_NAME = "custom"
 
@@ -112,13 +115,27 @@ class M3UAccount(models.Model):
         the global ``m3u_hash_key`` CoreSettings value. A missing key means
         this account inherits the global default. Tokens are stripped and
         limited to the known hash field set.
+
+        Never returns an empty list: a global value that names no field is
+        reread from Postgres, and ``UnusableHashKeyError`` is raised when
+        storage names none either (see ``resolve_m3u_hash_keys``).
         """
         custom_props = self.custom_properties or {}
         if isinstance(custom_props, dict):
             keys = parse_m3u_hash_keys(custom_props.get("hash_key"))
             if keys:
                 return keys
-        return parse_m3u_hash_keys(CoreSettings.get_m3u_hash_key())
+        keys, source = resolve_m3u_hash_keys(
+            parse_m3u_hash_keys(CoreSettings.get_m3u_hash_key())
+        )
+        if source == "database":
+            logger.warning(
+                "Account %s: the cached M3U Hash Key names no usable field; "
+                "using the stored key %s from the database.",
+                self.id,
+                ",".join(keys),
+            )
+        return keys
 
     def clean(self):
         if self.max_streams < 0:

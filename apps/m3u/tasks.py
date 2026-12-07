@@ -40,6 +40,7 @@ from core.xtream_codes import Client as XCClient
 from core.utils import send_websocket_update
 from apps.m3u.credentials import get_transformed_credentials
 from .utils import (
+    UnusableHashKeyError,
     convert_js_numbered_backreferences,
     normalize_stream_url,
     parse_is_adult,
@@ -3794,8 +3795,28 @@ def _refresh_single_m3u_account_impl(account_id, continuation=None):
         return "Failed to update m3u account, no data available"
 
     # Use this account's own hash key override when set, otherwise fall
-    # back to the global M3U Hash Key setting.
-    hash_keys = account.get_effective_hash_keys()
+    # back to the global M3U Hash Key setting. With no usable field every
+    # stream hashes alike, so refuse before the first batch.
+    try:
+        hash_keys = account.get_effective_hash_keys()
+    except UnusableHashKeyError as error:
+        error_msg = f"Cannot refresh M3U account: {error}"
+        logger.error("Account %s refresh aborted: %s", account_id, error)
+        # The normal path removes the parsed playlist in its cleanup; drop
+        # it here too so the retry refetches instead of reusing this parse.
+        try:
+            os.remove(os.path.join(m3u_dir, f"{account_id}.json"))
+        except OSError:
+            pass
+        _set_m3u_account_status(
+            account_id,
+            M3UAccount.Status.ERROR,
+            error_msg,
+            account_name=account.name,
+            notify_error=True,
+            ws_error=error_msg,
+        )
+        return error_msg
 
     existing_groups = {
         group.name: group.id

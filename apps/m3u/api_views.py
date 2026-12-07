@@ -38,7 +38,7 @@ from .serializers import (
 )
 
 from .tasks import refresh_single_m3u_account, refresh_m3u_accounts, refresh_account_info
-from .utils import hash_key_fields
+from .utils import UnusableHashKeyError, hash_key_fields, resolve_m3u_hash_keys
 from core.tasks import (
     rehash_streams,
     release_rehash_locks,
@@ -198,6 +198,23 @@ class M3UAccountViewSet(viewsets.ModelViewSet):
                 incoming_hash_fields is not _HASH_KEY_INVALID
                 and incoming_hash_fields != old_hash_fields
             ):
+                if not incoming_hash_fields:
+                    # Clearing the override makes the account inherit the
+                    # global key. Refuse before saving while storage names
+                    # no field: the account could then be neither rehashed
+                    # nor refreshed.
+                    try:
+                        resolve_m3u_hash_keys([])
+                    except UnusableHashKeyError:
+                        message = (
+                            "The global M3U Hash Key names no usable field. "
+                            "Set a usable M3U Hash Key under Settings > "
+                            "Stream Settings before clearing this override."
+                        )
+                        return Response(
+                            {"detail": message, "hash_key": [message]},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
                 hash_key_changing = True
                 preacquired_locks, blocked, lock_token = try_acquire_rehash_locks(
                     account_id=instance.id
@@ -265,16 +282,30 @@ class M3UAccountViewSet(viewsets.ModelViewSet):
             # rehash cannot race a concurrent refresh.
             if hash_key_changing:
                 instance.refresh_from_db(fields=["custom_properties"])
-                new_keys = instance.get_effective_hash_keys()
-                lock_ids = list(preacquired_locks)
-                rehash_streams.delay(
-                    new_keys,
-                    account_id=instance.id,
-                    locks_preacquired=True,
-                    preacquired_lock_ids=lock_ids,
-                    preacquired_lock_token=lock_token,
-                )
-                preacquired_locks = []
+                try:
+                    new_keys = instance.get_effective_hash_keys()
+                except UnusableHashKeyError as error:
+                    # The global key became unusable after the check above.
+                    # The save stands and no rehash is queued, so the
+                    # streams keep their hashes; refreshes refuse until the
+                    # key is set. Answer 200 for the saved change; the
+                    # finally releases the locks.
+                    logger.warning(
+                        "Account %s: hash key override cleared, rehash not "
+                        "queued: %s",
+                        instance.id,
+                        error,
+                    )
+                else:
+                    lock_ids = list(preacquired_locks)
+                    rehash_streams.delay(
+                        new_keys,
+                        account_id=instance.id,
+                        locks_preacquired=True,
+                        preacquired_lock_ids=lock_ids,
+                        preacquired_lock_token=lock_token,
+                    )
+                    preacquired_locks = []
 
             # Check if VOD setting changed and trigger refresh if needed
             new_vod_enabled = request.data.get("enable_vod", old_vod_enabled)

@@ -207,11 +207,26 @@ class Stream(models.Model):
         ``keys`` must be a parsed field list (for example from
         ``get_effective_hash_keys()``). When omitted, the global M3U Hash
         Key CSV is parsed once here.
+
+        Raises ``UnusableHashKeyError`` when no recognised field is left,
+        because hashing ``{}`` gives every stream the same digest.
         """
-        from apps.m3u.utils import parse_m3u_hash_keys
+        from apps.m3u.utils import (
+            M3U_HASH_KEY_FIELDS,
+            UnusableHashKeyError,
+            parse_m3u_hash_keys,
+        )
 
         if keys is None:
             keys = parse_m3u_hash_keys(CoreSettings.get_m3u_hash_key())
+
+        keys = [key for key in keys if key in M3U_HASH_KEY_FIELDS]
+        if not keys:
+            raise UnusableHashKeyError(
+                "Refusing to hash a stream with no usable M3U hash key field; "
+                "every stream would get the same hash. Set the M3U Hash Key "
+                "under Settings > Stream Settings."
+            )
 
         # For XC accounts, use stream_id instead of url when 'url' is in the hash keys
         # This ensures credential/URL changes don't break stream identity

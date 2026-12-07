@@ -24,9 +24,18 @@ from apps.channels.models import (
 )
 from apps.m3u.models import M3UAccount
 from apps.m3u.tasks import _refresh_single_m3u_account_impl, refresh_single_m3u_account
+from core.models import CoreSettings, STREAM_SETTINGS_KEY
 
 
 class XCEmptyFetchGuardTests(TransactionTestCase):
+    def setUp(self):
+        # TransactionTestCase truncates the migration-seeded stream_settings
+        # row, and a refresh with no usable M3U hash key now refuses before it
+        # reaches the provider response these tests exercise.
+        CoreSettings._update_group(
+            STREAM_SETTINGS_KEY, "Stream Settings", {"m3u_hash_key": "url"}
+        )
+
     @patch("apps.m3u.tasks.queue_xc_refresh_continuation")
     @patch("apps.m3u.tasks.release_owned_task_lock")
     @patch("apps.m3u.tasks.TaskLockRenewer")

@@ -666,6 +666,7 @@ def rehash_streams(
     are released in ``finally``.
     """
     from apps.channels.models import Stream
+    from apps.m3u.utils import UnusableHashKeyError, resolve_m3u_hash_keys
 
     logger.info("Starting stream rehash process")
 
@@ -723,6 +724,30 @@ def rehash_streams(
     lock_renewers = []
     try:
         lock_renewers = _start_rehash_lock_renewers(acquired_locks, lock_token)
+
+        # Resolve the default keys under the lock. An empty or unusable
+        # list would hash {} for every stream and merge them all into one,
+        # so reread the stored key once and refuse if it names no field.
+        # A scoped run on an override account never uses ``keys``.
+        if account_id is None or account_id not in account_hash_overrides:
+            try:
+                keys, keys_source = resolve_m3u_hash_keys(keys)
+            except UnusableHashKeyError as error:
+                logger.error("Rehash refused: %s", error)
+                send_websocket_update(
+                    "updates",
+                    "update",
+                    {
+                        "success": False,
+                        "type": "stream_rehash",
+                        "action": "blocked",
+                        "message": f"Stream rehash refused: {error}",
+                    },
+                )
+                return f"Rehash refused: {error}"
+            if keys_source == "database":
+                logger.info("Rehash using the stored M3U Hash Key: %s", keys)
+
         batch_size = 1000
 
         # Track statistics

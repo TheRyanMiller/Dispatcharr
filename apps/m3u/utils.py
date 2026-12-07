@@ -13,6 +13,48 @@ logger = logging.getLogger(__name__)
 M3U_HASH_KEY_FIELDS = frozenset({"name", "url", "tvg_id", "m3u_id", "group"})
 
 
+class UnusableHashKeyError(RuntimeError):
+    """The M3U Hash Key names no field that can identify a stream.
+
+    Hashing no field serializes ``{}`` for every stream, so one digest
+    covers the whole install and ``bulk_create(ignore_conflicts=True)``
+    keeps a single row per batch without raising. Callers refuse the run
+    instead of guessing a field list, which would merge streams the
+    operator's real key keeps apart.
+    """
+
+
+def resolve_m3u_hash_keys(keys):
+    """Return ``(fields, source)``: the hash key fields to use for a run.
+
+    ``keys`` is an already-parsed field list. Unrecognised names are
+    dropped first. When nothing usable is left, the global M3U Hash Key is
+    reread once from Postgres, bypassing the settings cache, and
+    ``source`` is ``"database"`` instead of ``"given"``: the cache can hold
+    the ``""`` code default while storage holds the configured key (see
+    ``CoreSettings.get_m3u_hash_key_uncached``). Raises
+    ``UnusableHashKeyError`` when storage names no usable field either.
+    A database error propagates.
+
+    Resolve once per run, not per stream.
+    """
+    from core.models import CoreSettings
+
+    fields = [key for key in (keys or []) if key in M3U_HASH_KEY_FIELDS]
+    if fields:
+        return fields, "given"
+
+    stored = parse_m3u_hash_keys(CoreSettings.get_m3u_hash_key_uncached())
+    if stored:
+        return stored, "database"
+
+    raise UnusableHashKeyError(
+        "The M3U Hash Key names no usable field (allowed: "
+        + ", ".join(sorted(M3U_HASH_KEY_FIELDS))
+        + "). Set it under Settings > Stream Settings, then retry."
+    )
+
+
 def parse_m3u_hash_keys(value, *, strict=False):
     """Parse a comma-separated M3U hash key CSV into field names.
 
