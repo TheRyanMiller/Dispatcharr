@@ -9,11 +9,21 @@ from apps.channels.access import is_admin_user
 from apps.channels.serializers import (
     ChannelGroupM3UAccountSerializer,
 )
+from django.db import transaction
 from datetime import timezone as dt_tz
 import logging
 import json
 
 logger = logging.getLogger(__name__)
+
+# Sync settings a nested channel_groups entry writes; see the drift test.
+# A nested custom_properties is still ignored here: /group-settings/ sets it.
+GROUP_SETTING_FIELDS = (
+    "enabled",
+    "auto_channel_sync",
+    "auto_sync_channel_start",
+    "auto_sync_channel_end",
+)
 
 
 def _is_admin_request(context):
@@ -371,26 +381,59 @@ class M3UAccountSerializer(serializers.ModelSerializer):
             setattr(instance, attr, value)
         instance.save()
 
-        # Prepare a list of memberships to update
-        memberships_to_update = []
-        for group_data in channel_group_data:
-            group = group_data.get("channel_group")
-            enabled = group_data.get("enabled")
-
-            try:
-                membership = ChannelGroupM3UAccount.objects.get(
-                    m3u_account=instance, channel_group=group
+        # Write every sync setting an entry carries, not just `enabled`, and
+        # only those: a setting the entry omits keeps its stored value.
+        # The account is saved above, outside this transaction, as before:
+        # on an upload the view has already deleted the old playlist, so a
+        # later failure must not roll file_path back to it.
+        with transaction.atomic():
+            # Locked, so the range check below sees bounds no concurrent
+            # request can move, and in pk order, so requests to this
+            # endpoint take the locks in the same order.
+            memberships = {
+                membership.channel_group_id: membership
+                for membership in ChannelGroupM3UAccount.objects.select_for_update()
+                .filter(
+                    m3u_account=instance,
+                    channel_group__in=[
+                        group_data.get("channel_group")
+                        for group_data in channel_group_data
+                    ],
                 )
-                membership.enabled = enabled
-                memberships_to_update.append(membership)
-            except ChannelGroupM3UAccount.DoesNotExist:
-                continue
+                .order_by("pk")
+            }
+            for group_data in channel_group_data:
+                group = group_data.get("channel_group")
+                membership = memberships.get(getattr(group, "pk", group))
+                if membership is None:
+                    continue
+                for field in GROUP_SETTING_FIELDS:
+                    if field in group_data:
+                        setattr(membership, field, group_data[field])
 
-        # Perform the bulk update
-        if memberships_to_update:
-            ChannelGroupM3UAccount.objects.bulk_update(
-                memberships_to_update, ["enabled"]
-            )
+            # Fixed numbering (the default mode) counts up from the start
+            # bound, so keep the stored bounds, as before, when the final
+            # range would leave it no number: an inverted range, or a start
+            # of 2**52 or more, from which counting up can reach 2**53, where
+            # adding one no longer changes a float. The nested serializer
+            # cannot check a lone bound against the stored one, and a 400
+            # here would reach an upload after the old playlist is deleted.
+            for membership in memberships.values():
+                start = membership.auto_sync_channel_start
+                end = membership.auto_sync_channel_end
+                if start is not None and (
+                    start >= 2**52 or (end is not None and end < start)
+                ):
+                    membership.refresh_from_db(
+                        fields=["auto_sync_channel_start", "auto_sync_channel_end"]
+                    )
+
+            # A setting an entry omitted is rewritten with the value read
+            # under the lock, so it keeps its stored value.
+            if memberships:
+                ChannelGroupM3UAccount.objects.bulk_update(
+                    list(memberships.values()), list(GROUP_SETTING_FIELDS)
+                )
 
         # Write exp_date through to the default profile.
         # Use a fresh DB query (not the prefetch cache) so we get the profile

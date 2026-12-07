@@ -3,6 +3,7 @@ import os
 from datetime import datetime
 
 from rest_framework import serializers
+from rest_framework.fields import empty
 from .models import (
     Stream,
     Channel,
@@ -220,10 +221,18 @@ class StreamSerializer(serializers.ModelSerializer):
         return data
 
 
+class OmittableBooleanField(serializers.BooleanField):
+    """Leaves a key omitted from form input absent instead of False."""
+
+    default_empty_html = empty
+
+
 class ChannelGroupM3UAccountSerializer(serializers.ModelSerializer):
     m3u_accounts = serializers.IntegerField(source="m3u_accounts.id", read_only=True)
     enabled = serializers.BooleanField()
-    auto_channel_sync = serializers.BooleanField(default=False)
+    # No default, and omittable in form input: M3UAccountSerializer writes
+    # every sync setting an entry carries, so either would reset it on a PUT.
+    auto_channel_sync = OmittableBooleanField(required=False)
     auto_sync_channel_start = serializers.FloatField(
         allow_null=True, required=False, min_value=1
     )
